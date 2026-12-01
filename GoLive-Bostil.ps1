@@ -23,7 +23,7 @@
 
 [CmdletBinding()]
 param(
-    [ValidateSet('Forge', 'Watch', 'Revert', 'Probe')]
+    [ValidateSet('Forge', 'Watch', 'Revert', 'Probe', 'Diag')]
     [string]$Mode = 'Forge',
 
     [int]$DebugPort = 9222,
@@ -249,6 +249,45 @@ $JsForgeShim = @'
   };
   window.goliveForgeStatus=()=>({forgeIP:window.__forgeIP, log:window.__wslog});
   return 'OK:ws-forge-hooked forge='+String(window.__forgeIP);
+}catch(e){return 'ERR:'+String(e);}})()
+'@
+
+# Diagnostic forge shim: same forge behaviour (keeps the op1 patch active) but logs EVERY
+# op1 across ALL WebSockets - the voice-channel gateway AND the Go Live stream transport -
+# with its host, address presence, mode, and whether it was forged. Decides whether the
+# stream op1 is being caught or slipping through.
+$JsDiagShim = @'
+(()=>{try{
+  window.__forgeIP='__FORGE_IP__';
+  if(window.__wsdiag){return 'ALREADY diag forge='+String(window.__forgeIP);}
+  window.__wsdiag=true; window.__wslog=window.__wslog||[];
+  const t0=Date.now();
+  const ts=()=>'+'+((Date.now()-t0)/1000).toFixed(1)+'s';
+  const S=WebSocket.prototype.send;
+  WebSocket.prototype.send=function(d){
+    try{
+      if(typeof d==='string' && d.length<8000 && d.indexOf('"op"')>=0){
+        let o=null; try{o=JSON.parse(d)}catch(e){}
+        if(o && o.op===1 && o.d && o.d.data){
+          const a=o.d.data.address;
+          const host=String(this.url||'').replace(/^wss?:\/\//,'').split('/')[0];
+          window.__wslog.push(ts()+' OP1 ws='+host+' addr='+a+' port='+o.d.data.port+' mode='+o.d.data.mode);
+          if(window.__forgeIP && a){
+            o.d.data.address=window.__forgeIP;
+            window.__wslog.push('     FORGED '+a+' -> '+window.__forgeIP+'  ['+host+']');
+            return S.call(this, JSON.stringify(o));
+          }else if(!a){
+            window.__wslog.push('     NOADDR op1 on '+host+' (nothing to forge)');
+          }
+        }else if(o && o.op===1){
+          window.__wslog.push(ts()+' OP1 (no d.data) ws='+String(this.url||'').replace(/^wss?:\/\//,'').split('/')[0]);
+        }
+      }
+    }catch(e){ window.__wslog.push('ERR:'+String(e).slice(0,60)); }
+    return S.apply(this, arguments);
+  };
+  window.goliveForgeStatus=()=>({forgeIP:window.__forgeIP, count:window.__wslog.length, log:window.__wslog});
+  return 'OK:diag-hooked forge='+String(window.__forgeIP);
 }catch(e){return 'ERR:'+String(e);}})()
 '@
 
@@ -566,8 +605,9 @@ if (-not $target) { throw "Discord did not expose port $DebugPort in 30s." }
 
 Write-Log 'INFO' "Target: $($target.url)"
 
-# Inject forge + play shim
-$shim = $JsForgeShim.Replace('__FORGE_IP__', $ForgeIp) + "`n;" + $JsRxShim
+# Inject forge + play shim (Diag mode swaps in the logging forge hook)
+$forgeSrc = if ($Mode -eq 'Diag') { $JsDiagShim } else { $JsForgeShim }
+$shim = $forgeSrc.Replace('__FORGE_IP__', $ForgeIp) + "`n;" + $JsRxShim
 $replies = Send-CdpShimAndNavigate -WebSocketUrl $target.webSocketDebuggerUrl -Source $shim -Url $target.url
 Write-Log 'INFO' "CDP: $($replies -join ' | ')"
 
@@ -583,4 +623,40 @@ while ((Get-Date) -lt $deadline) {
 if ($st -notmatch '"forge"') { throw 'Forge not confirmed. Shim did not run.' }
 
 Write-Log 'OK' "Forge ready (IP $ForgeIp): $st"
+
+# Diag mode: let the user actually try Go Live / watch, then dump every op1 captured.
+if ($Mode -eq 'Diag') {
+    Write-Log 'OK' 'DIAG INSTRUMENTED. Now in Discord: join the SAME voice channel as the peer, then click Go Live (to stream) OR click the peer''s live tile (to watch). Let it run ~15s whether it succeeds or shows "Stream failed to start".'
+    if (-not $NoPause -and -not $env:GOLIVE_NOPAUSE) {
+        Read-Host 'Press Enter AFTER you have attempted to stream/watch' | Out-Null
+    } else {
+        $wait = if ($env:GOLIVE_DIAG_WAIT -and ($env:GOLIVE_DIAG_WAIT -as [int])) { [int]$env:GOLIVE_DIAG_WAIT } else { 90 }
+        Write-Log 'INFO' "Diag: capturing for ${wait}s - stream/watch NOW."
+        Start-Sleep -Seconds $wait
+    }
+    $dumpJs = "(()=>{try{return JSON.stringify(window.goliveForgeStatus?window.goliveForgeStatus():{err:'hook missing'});}catch(e){return JSON.stringify({err:String(e)});}})()"
+    $dump = ''
+    try { $dump = Invoke-CdpEvaluate -WebSocketUrl $target.webSocketDebuggerUrl -Expression $dumpJs -TimeoutSec 15 } catch { $dump = "{`"err`":`"$($_.Exception.Message)`"}" }
+    Write-Log 'INFO' "DIAG raw: $dump"
+    try {
+        $obj = $dump | ConvertFrom-Json
+        if ($obj.err) {
+            Write-Log 'WARN' "Diag dump error: $($obj.err)"
+        } else {
+            Write-Log 'OK' "op1 events captured: $($obj.count)"
+            if ($obj.count -eq 0) {
+                Write-Log 'WARN' 'No op1 seen. Either no voice/stream transport opened, or the hook was installed after the socket. Make sure Discord was launched by this script, then retry while actively clicking Go Live.'
+            }
+            foreach ($line in @($obj.log)) { Write-Log 'INFO' "  $line" }
+            $hosts = @($obj.log | Where-Object { $_ -match 'OP1 ws=' } | ForEach-Object { ($_ -replace '.*ws=([^ ]+).*', '$1') } | Sort-Object -Unique)
+            $forged = @($obj.log | Where-Object { $_ -match 'FORGED' }).Count
+            $noaddr = @($obj.log | Where-Object { $_ -match 'NOADDR' }).Count
+            Write-Log 'OK' ("Summary: distinct voice/stream hosts sending op1 = {0} [{1}]; forged = {2}; op1-without-address = {3}." -f $hosts.Count, ($hosts -join ', '), $forged, $noaddr)
+            Write-Log 'INFO' 'Read: if you streamed and see only ONE host forged (the base voice gateway) but the stream still failed, the Go Live stream transport is not emitting a forgeable op1 here. If you see TWO hosts both FORGED and it still failed, the gate is not the signaled address in this mixed-region setup.'
+        }
+    } catch { Write-Log 'WARN' "Diag parse failed: $($_.Exception.Message)" }
+    if (-not $NoPause -and -not $env:GOLIVE_NOPAUSE) { Read-Host 'Enter to exit' | Out-Null }
+    exit 0
+}
+
 Write-Log 'OK' 'Done. Join voice channel manually, then stream or watch as needed.'
